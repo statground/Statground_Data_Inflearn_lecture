@@ -76,6 +76,65 @@ func (s *Service) ResumeFirstPublicLectureViews(ctx context.Context, checkpoint 
 	return s.refreshPublicLectureViews(ctx, &resume)
 }
 
+// ReconcileActivatedLectureReaders finishes the reader handoff for one already
+// committed activation. It does not acquire a lease or regenerate projections.
+func (s *Service) ReconcileActivatedLectureReaders(ctx context.Context, expectedActivation string) error {
+	const phase = "public_reader_transition_active_reconcile"
+	if !isCanonicalUUID(expectedActivation) || !s.Cfg.PublicationV2Enabled || strings.TrimSpace(s.Cfg.PublicationWriterID) == "" {
+		return stateError("degraded", phase, "invalid_reconcile_identity")
+	}
+	cfg, err := loadLectureReaderConfig(s.Cfg.PublicationReaderConfig)
+	if err != nil {
+		return err
+	}
+	if err := s.validatePublicRefreshWriteSafety(ctx); err != nil {
+		return err
+	}
+	topology, err := s.readPublicationTopology(ctx)
+	if err != nil {
+		return err
+	}
+	lease, err := s.readCurrentPublicationLease(ctx)
+	if err != nil {
+		return err
+	}
+	if lease.LeaseUUID == "" || lease.WriterID != strings.TrimSpace(s.Cfg.PublicationWriterID) {
+		return stateError("deferred", phase, "original_writer_lease_unavailable")
+	}
+	if err := s.readbackPublicationLease(ctx, topology, lease); err != nil {
+		return err
+	}
+	pointers, _, err := s.readPublicationPointer(ctx, phase)
+	if err != nil {
+		return err
+	}
+	activation, err := activationFromCurrentPointers(pointers)
+	if err != nil || !strings.EqualFold(activation.ActivationUUID, expectedActivation) {
+		return stateError("degraded", phase, "activation_or_lease_changed")
+	}
+	rows, err := s.CHQueryRows(ctx, fmt.Sprintf(`SELECT toUnixTimestamp64Milli(activated_at) AS activated_ms
+		FROM lecture_publication.inflearn_public_catalog_activation_local
+		WHERE activation_uuid=toUUID(%s) AND activation_revision=%d
+		AND lease_uuid=toUUID(%s) AND fence_epoch=%d LIMIT 2`,
+		QuoteSQLString(activation.ActivationUUID), activation.Revision, QuoteSQLString(lease.LeaseUUID), lease.FenceEpoch))
+	if err != nil {
+		return newUpdateReadStateError(phase, err)
+	}
+	if len(rows) != 1 || asInt64(rows[0]["activated_ms"]) <= 0 {
+		return stateError("degraded", phase, "activation_or_lease_changed")
+	}
+	activation.FenceEpoch = lease.FenceEpoch
+	activation.LeaseUUID = lease.LeaseUUID
+	activation.ActivatedMS = asInt64(rows[0]["activated_ms"])
+	if err := s.readbackActivation(ctx, topology, activation); err != nil {
+		return err
+	}
+	if err := s.requireCurrentPublicationLease(ctx, lease, phase); err != nil {
+		return err
+	}
+	return s.reconcilePublicationTransitionReaders(ctx, topology, cfg, lease)
+}
+
 // RecoverFirstPublicationReaders reopens a proven unactivated reader transition
 // under the same lease. It stops after the reader protocol reconciliation.
 func (s *Service) RecoverFirstPublicationReaders(ctx context.Context, checkpoint FirstPublicationCheckpoint) error {

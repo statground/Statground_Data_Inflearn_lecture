@@ -17,9 +17,11 @@ func main() {
 	checkReadersOnly := flag.Bool("check-readers-only", false, "read the DB reader inventory and authenticated process states")
 	resumePath := flag.String("resume-first-publication", "", "private checkpoint for an interrupted first publication")
 	recoverReaders := flag.Bool("recover-first-publication-readers", false, "reconcile unactivated readers under the checkpoint lease")
+	reconcileActivated := flag.String("reconcile-activated-readers", "", "finish the reader handoff for this committed activation UUID under its existing lease")
 	flag.Parse()
 	if flag.NArg() != 0 || (*checkReadersOnly && (*checkOnly || *resumePath != "")) ||
-		(*recoverReaders && (*checkOnly || *checkReadersOnly || *resumePath == "")) {
+		(*recoverReaders && (*checkOnly || *checkReadersOnly || *resumePath == "")) ||
+		(*reconcileActivated != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders)) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -29,6 +31,14 @@ func main() {
 		os.Exit(1)
 	}
 	svc := inflearn.NewService(cfg)
+	if *reconcileActivated != "" {
+		if err := svc.ReconcileActivatedLectureReaders(context.Background(), *reconcileActivated); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(`{"status":"committed_readers_reconciled"}`)
+		return
+	}
 	var checkpoint inflearn.FirstPublicationCheckpoint
 	if *resumePath != "" {
 		checkpoint, err = readCheckpoint(*resumePath)
