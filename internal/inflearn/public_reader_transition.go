@@ -33,7 +33,6 @@ const (
 	publicationTransitionTimeoutSeconds = uint64(60)
 
 	lectureTransitionReleaseLocalTable = "lecture_publication.inflearn_public_catalog_reader_transition_ack_v2_local"
-	lectureTransitionReleaseTable      = "lecture_publication.inflearn_public_catalog_reader_transition_ack_v2"
 )
 
 var publicationTransitionInventoryKeys = stringSet(
@@ -1031,20 +1030,54 @@ func (s *Service) appendAndReadbackPublicationTransitionRelease(ctx context.Cont
 			"sitemap_sha256": receipt.SitemapSHA256, "complete": 1, "recorded_at": utcClickHouseTime(recordedAt),
 		})
 	}
-	payload, err := encodeClickHouseJSONEachRow(columns, rows)
-	if err != nil {
-		return publicationTransitionRelease{}, stateError("degraded", "public_reader_transition_ack", "reader_ack_encoding_failed")
+	readRows := func() (map[string]bool, string, error) {
+		return s.readPublicationTransitionACKCoverage(ctx, topology, prepared, receipts, activation,
+			sourceAuthorityRevision, ackUUID, readerInventorySHA, receiptSetSHA, finalProofSHA)
 	}
-	token := "lecture-reader-transition-v2-" + ackUUID
-	sql := fmt.Sprintf(`INSERT INTO %s (%s)
-		SETTINGS insert_distributed_sync=1,insert_quorum=4,insert_quorum_parallel=0,
-		insert_deduplicate=1,insert_deduplication_token=%s FORMAT JSONEachRow`,
-		lectureTransitionReleaseTable, clickHouseColumnList(columns), QuoteSQLString(token))
-	_, insertErr := s.chPost(ctx, sql, payload, "application/x-ndjson")
-	if err := reconcilePublicationWrite("public_reader_transition_ack_insert", insertErr, func() error {
-		return s.readbackPublicationTransitionRelease(ctx, topology, prepared, receipts, activation, sourceAuthorityRevision, ackUUID, readerInventorySHA, receiptSetSHA, finalProofSHA)
-	}); err != nil {
+	present, recordedAtText, err := readRows()
+	if err != nil {
 		return publicationTransitionRelease{}, err
+	}
+	pending := make([]map[string]any, 0, len(rows)-len(present))
+	var pendingIdentities []string
+	for _, row := range rows {
+		identity := asString(row["app_service"]) + "\x00" + asString(row["reader_instance"])
+		if present[identity] {
+			continue
+		}
+		if recordedAtText != "" {
+			row["recorded_at"] = recordedAtText
+		}
+		pending = append(pending, row)
+		pendingIdentities = append(pendingIdentities, identity)
+	}
+	if len(pending) > 0 {
+		payload, err := encodeClickHouseJSONEachRow(columns, pending)
+		if err != nil {
+			return publicationTransitionRelease{}, stateError("degraded", "public_reader_transition_ack", "reader_ack_encoding_failed")
+		}
+		// The four replicas share a Keeper path. Send one block to its local
+		// ReplicatedMergeTree to keep a single quorum fence and write outcome.
+		sort.Strings(pendingIdentities)
+		pendingHash := sha256.Sum256([]byte(strings.Join(pendingIdentities, "\n")))
+		token := "lecture-reader-transition-v2-local-" + ackUUID + "-" + hex.EncodeToString(pendingHash[:])
+		sql := fmt.Sprintf(`INSERT INTO %s (%s)
+			SETTINGS insert_quorum=4,insert_quorum_parallel=0,insert_deduplicate=1,
+			insert_deduplication_token=%s FORMAT JSONEachRow`,
+			lectureTransitionReleaseLocalTable, clickHouseColumnList(columns), QuoteSQLString(token))
+		_, insertErr := s.chPost(ctx, sql, payload, "application/x-ndjson")
+		if err := reconcilePublicationWrite("public_reader_transition_ack_insert", insertErr, func() error {
+			complete, _, err := readRows()
+			if err != nil {
+				return err
+			}
+			if len(complete) != len(receipts) {
+				return stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_endpoint_set_incomplete")
+			}
+			return nil
+		}); err != nil {
+			return publicationTransitionRelease{}, err
+		}
 	}
 	return publicationTransitionRelease{
 		TransitionID: prepared.TransitionID, ACKUUID: ackUUID, ACKRevision: activation.Revision,
@@ -1053,9 +1086,9 @@ func (s *Service) appendAndReadbackPublicationTransitionRelease(ctx context.Cont
 	}, nil
 }
 
-func (s *Service) readbackPublicationTransitionRelease(ctx context.Context, topology map[string]int, prepared preparedPublicationTransition, receipts []publicationTransitionCommitReceiptValue, activation activationEvidence, sourceAuthorityRevision uint64, ackUUID, inventorySHA, receiptSetSHA, finalProofSHA string) error {
+func (s *Service) readPublicationTransitionACKCoverage(ctx context.Context, topology map[string]int, prepared preparedPublicationTransition, receipts []publicationTransitionCommitReceiptValue, activation activationEvidence, sourceAuthorityRevision uint64, ackUUID, inventorySHA, receiptSetSHA, finalProofSHA string) (map[string]bool, string, error) {
 	if err := s.execPublicRefreshCommand(ctx, "SYSTEM SYNC REPLICA "+lectureTransitionReleaseLocalTable+" STRICT", 2*time.Minute); err != nil {
-		return newUpdateReadStateError("public_reader_transition_ack_sync", err)
+		return nil, "", newUpdateReadStateError("public_reader_transition_ack_sync", err)
 	}
 	rows, err := s.CHQueryRows(ctx, fmt.Sprintf(`SELECT hostName() AS hostname,toString(ack_uuid) AS ack_uuid,
 		toString(ack_revision) AS ack_revision,toString(transition_id) AS transition_id,
@@ -1070,20 +1103,23 @@ func (s *Service) readbackPublicationTransitionRelease(ctx context.Context, topo
 		toString(prepare_receipt_sha256) AS prepare_receipt_sha256,toString(commit_receipt_sha256) AS commit_receipt_sha256,
 		toUnixTimestamp64Milli(generation) AS generation_ms,toString(list_count) AS list_count,
 		toString(detail_course_id) AS detail_course_id,toString(homepage_count) AS homepage_count,
-		toString(sitemap_entry_count) AS sitemap_entry_count,toString(sitemap_sha256) AS sitemap_sha256,toString(complete) AS complete
+		toString(sitemap_entry_count) AS sitemap_entry_count,toString(sitemap_sha256) AS sitemap_sha256,toString(complete) AS complete,
+		toString(recorded_at) AS recorded_at
 		FROM clusterAllReplicas(%s,'lecture_publication','inflearn_public_catalog_reader_transition_ack_v2_local') AS receipt
-		WHERE receipt.transition_id=toUUID(%s) AND receipt.ack_uuid=toUUID(%s)
+		WHERE receipt.transition_id=toUUID(%s)
 		ORDER BY hostname,app_service,reader_instance
 		SETTINGS skip_unavailable_shards=0,max_threads=1,max_execution_time=30`,
-		QuoteSQLString(s.Cfg.CHCluster), QuoteSQLString(prepared.TransitionID), QuoteSQLString(ackUUID)))
+		QuoteSQLString(s.Cfg.CHCluster), QuoteSQLString(prepared.TransitionID)))
 	if err != nil {
-		return newUpdateReadStateError("public_reader_transition_ack_readback", err)
+		return nil, "", newUpdateReadStateError("public_reader_transition_ack_readback", err)
 	}
 	expected := make(map[string]publicationTransitionCommitReceiptValue, len(receipts))
 	for _, receipt := range receipts {
 		expected[receipt.Prepared.Inventory.Reader.Config.AppService+"\x00"+receipt.Prepared.Inventory.Reader.Config.ReaderInstance] = receipt
 	}
 	seen := map[string]bool{}
+	counts := make(map[string]int, len(expected))
+	var recordedAt string
 	for _, row := range rows {
 		host := asString(row["hostname"])
 		identity := asString(row["app_service"]) + "\x00" + asString(row["reader_instance"])
@@ -1096,7 +1132,14 @@ func (s *Service) readbackPublicationTransitionRelease(ctx context.Context, topo
 			"list_count": receipt.ListCount, "detail_course_id": receipt.DetailCourseID,
 			"homepage_count": receipt.HomepageCount, "sitemap_entry_count": receipt.SitemapEntryCount, "complete": 1,
 		}
-		mismatch := topology[host] == 0 || seen[key] || !ok || asString(row["ack_uuid"]) != ackUUID ||
+		timestamp := asString(row["recorded_at"])
+		if _, err := time.Parse("2006-01-02 15:04:05.000", timestamp); err != nil {
+			return nil, "", stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_recorded_time_invalid")
+		}
+		if recordedAt == "" {
+			recordedAt = timestamp
+		}
+		mismatch := recordedAt != timestamp || topology[host] == 0 || seen[key] || !ok || asString(row["ack_uuid"]) != ackUUID ||
 			asString(row["transition_id"]) != prepared.TransitionID || asString(row["activation_uuid"]) != activation.ActivationUUID ||
 			asString(row["run_uuid"]) != activation.RunUUID || asString(row["reader_inventory_uuid"]) != prepared.Inventory.UUID ||
 			asString(row["reader_inventory_sha256"]) != inventorySHA || asString(row["reader_receipts_sha256"]) != receiptSetSHA ||
@@ -1111,14 +1154,19 @@ func (s *Service) readbackPublicationTransitionRelease(ctx context.Context, topo
 			mismatch = mismatch || parseErr != nil || got != want
 		}
 		if mismatch {
-			return stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_evidence_mismatch")
+			return nil, "", stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_evidence_mismatch")
 		}
 		seen[key] = true
+		counts[identity]++
 	}
-	if len(seen) != len(topology)*len(expected) {
-		return stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_endpoint_set_incomplete")
+	present := make(map[string]bool, len(counts))
+	for identity, count := range counts {
+		if count != len(topology) {
+			return nil, "", stateError("degraded", "public_reader_transition_ack_readback", "reader_ack_endpoint_set_mismatch")
+		}
+		present[identity] = true
 	}
-	return nil
+	return present, recordedAt, nil
 }
 
 func (s *Service) finalizePublicationTransitionReaders(ctx context.Context, receipts []publicationTransitionCommitReceiptValue, baseRelease publicationTransitionRelease) error {
