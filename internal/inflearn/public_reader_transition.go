@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -535,7 +536,10 @@ func commitPublicationTransitionReader(ctx context.Context, prepared publication
 		return publicationTransitionCommitReceiptValue{}, err
 	}
 	value, err := requestPublicationTransition(ctx, prepared.Inventory.Reader.Config, endpoint, body)
-	if err != nil || !exactJSONKeys(value, publicationTransitionCommitReceiptKeys) {
+	if err != nil {
+		return publicationTransitionCommitReceiptValue{}, err
+	}
+	if !exactJSONKeys(value, publicationTransitionCommitReceiptKeys) {
 		return publicationTransitionCommitReceiptValue{}, fmt.Errorf("publication transition commit contract")
 	}
 	expectedStrings := map[string]string{
@@ -1403,19 +1407,48 @@ func (s *Service) reconcilePublicationTransitionReaders(ctx context.Context, top
 		}
 	}
 	prepared := preparedPublicationTransition{TransitionID: transitionID, Inventory: inventory}
+	committed := make([]publicationTransitionCommitReceiptValue, 0, len(states))
 	for _, state := range states {
 		surface := lectureSurfaceForService(state.Reader.Config.AppService)
 		oldAuthority := oldTransitionAuthorityForReader(oldPointers[surface], oldSourceAuthorityRevision, state.Reader.Config.AppService)
 		candidate := transitionAuthorityForReader(currentActivation, candidateSourceAuthorityRevision, state.Reader.Config.AppService)
+		oldDigest, _ := canonicalJSONSHA256(oldAuthority.jsonValue())
+		if state.TransitionID == transitionID && !state.AdmissionOpen && state.Inflight == 0 &&
+			state.OldAuthoritySHA256 == oldDigest && validLowerSHA256(state.OldStateProofSHA256) &&
+			validLowerSHA256(state.PrepareReceiptSHA256) &&
+			(state.Phase == "prepared" || state.Phase == "committing" || state.Phase == "committed") {
+			// The same reader verifies its stored nonce, receipt digest, epoch
+			// and current serving authority before reusing the durable prepare.
+			receipt := publicationTransitionPrepareReceiptValue{
+				Inventory: state, TransitionID: transitionID,
+				PrepareNonce:             stablePublicationTransitionUUID("prepare", transitionID, state.Reader.Config.AppService, state.Reader.Config.ReaderInstance, state.Reader.EpochUUID),
+				OldAuthoritySHA256:       oldDigest,
+				CandidateAuthoritySHA256: state.CandidateAuthoritySHA256,
+				OldStateProofSHA256:      state.OldStateProofSHA256,
+				ReceiptSHA256:            state.PrepareReceiptSHA256,
+			}
+			proof, commitErr := commitPublicationTransitionReader(ctx, receipt, candidate)
+			if commitErr == nil {
+				prepared.Readers = append(prepared.Readers, receipt)
+				committed = append(committed, proof)
+				continue
+			}
+			var status *readerHTTPStatusError
+			if !errors.As(commitErr, &status) || status.StatusCode != http.StatusConflict {
+				return stateError("degraded", "public_reader_transition_reconcile", "durable_prepare_commit_failed")
+			}
+			// A restarted reader can require a new prepare for its new epoch.
+		}
 		receipt, err := preparePublicationTransitionReader(ctx, state, transitionID, oldAuthority, candidate)
 		if err != nil {
 			return stateError("degraded", "public_reader_transition_reconcile", "reader_prepare_resume_failed")
 		}
 		prepared.Readers = append(prepared.Readers, receipt)
-	}
-	committed, err := s.commitPublicationTransitionReaders(ctx, prepared, currentActivation, candidateSourceAuthorityRevision)
-	if err != nil {
-		return err
+		proof, err := commitPublicationTransitionReader(ctx, receipt, candidate)
+		if err != nil {
+			return stateError("degraded", "public_reader_transition_commit", "reader_commit_failed")
+		}
+		committed = append(committed, proof)
 	}
 	if err := s.proveCommittedPublicationTransitionReaders(ctx, prepared, committed); err != nil {
 		return err
