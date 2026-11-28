@@ -1457,7 +1457,7 @@ func (s *Service) reconcilePublicationTransitionReaders(ctx context.Context, top
 		"webr": currentActivation.WebRGenerationMS, "mirtype": currentActivation.MirGenerationMS,
 		"statground": currentActivation.StatgroundGenerationMS,
 	}
-	proof, err := s.runPublicationCandidatePreflight(ctx, generations, lease)
+	proof, err := s.runPublicationActiveReproof(ctx, generations, lease, currentActivation)
 	if err != nil {
 		return err
 	}

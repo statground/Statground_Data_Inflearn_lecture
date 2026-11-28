@@ -30,7 +30,9 @@ previous AS
     SELECT
       surface AS previous_surface,
       generation AS previous_generation,
-      source_fetched_max AS previous_source_fetched_max
+      source_fetched_max AS previous_source_fetched_max,
+      activation_revision AS previous_activation_revision,
+      activation_uuid AS previous_activation_uuid
     FROM lecture_publication.v_inflearn_public_catalog_generation_latest
 ),
 lease AS
@@ -308,8 +310,7 @@ proof AS
         AND s.row_count=p.row_count AND s.logical_key_count=p.logical_key_count
         AND s.fingerprint_sum=p.fingerprint_sum AND s.fingerprint_xor=p.fingerprint_xor
         AND dateDiff('second',p.source_fetched_max,now64(3,'Asia/Seoul')) BETWEEN 0 AND 129600
-        AND (old.previous_surface IS NULL OR (g.generation>old.previous_generation
-             AND p.source_fetched_max>old.previous_source_fetched_max))) OVER () AS matching_surface_count
+        AND (__GENERATION_BOUNDARY__)) OVER () AS matching_surface_count
     FROM candidate AS g
     INNER JOIN raw_physical AS r USING(surface)
     INNER JOIN raw_distributed AS d USING(surface)
@@ -350,12 +351,26 @@ ORDER BY proof.surface
 SETTINGS skip_unavailable_shards=0,max_threads=1`
 
 func renderPublicationCandidatePreflightSQL(generations map[string]int64, fenceEpoch uint64, leaseUUID string) string {
+	return renderPublicationProofSQL(generations, fenceEpoch, leaseUUID,
+		"old.previous_surface IS NULL OR (g.generation>old.previous_generation AND p.source_fetched_max>old.previous_source_fetched_max)")
+}
+
+func renderPublicationActiveReproofSQL(generations map[string]int64, fenceEpoch uint64, leaseUUID string, activation activationEvidence) string {
+	boundary := `old.previous_surface = g.surface AND g.generation = old.previous_generation
+		AND p.source_fetched_max = old.previous_source_fetched_max
+		AND old.previous_activation_revision = toUInt64(` + strconv.FormatUint(activation.Revision, 10) + `)
+		AND old.previous_activation_uuid = toUUID(` + QuoteSQLString(activation.ActivationUUID) + `)`
+	return renderPublicationProofSQL(generations, fenceEpoch, leaseUUID, boundary)
+}
+
+func renderPublicationProofSQL(generations map[string]int64, fenceEpoch uint64, leaseUUID, boundary string) string {
 	replacements := map[string]string{
 		"__WEBR_GENERATION_MS__":       strconv.FormatInt(generations["webr"], 10),
 		"__MIRTYPE_GENERATION_MS__":    strconv.FormatInt(generations["mirtype"], 10),
 		"__STATGROUND_GENERATION_MS__": strconv.FormatInt(generations["statground"], 10),
 		"__FENCE_EPOCH__":              strconv.FormatUint(fenceEpoch, 10),
 		"__LEASE_UUID__":               strings.ToLower(leaseUUID),
+		"__GENERATION_BOUNDARY__":      boundary,
 	}
 	rendered := publicationCandidatePreflightSQL
 	for token, value := range replacements {

@@ -571,6 +571,26 @@ func TestPublicationPreflightRendererRequiresThreeGenerationsAndFence(t *testing
 	}
 }
 
+func TestPublicationReproofRequiresTheExactAlreadyActivatedGeneration(t *testing.T) {
+	generations := map[string]int64{"webr": 200500, "mirtype": 300500, "statground": 400500}
+	lease := "018f0000-0000-7000-8000-000000000020"
+	activation := activationEvidence{Revision: 4, ActivationUUID: "018f0000-0000-7000-8000-000000000021"}
+	candidate := renderPublicationCandidatePreflightSQL(generations, 9, lease)
+	reproof := renderPublicationActiveReproofSQL(generations, 9, lease, activation)
+	if !strings.Contains(candidate, "g.generation>old.previous_generation") || strings.Contains(candidate, activation.ActivationUUID) {
+		t.Fatal("a new publication must still advance the previous generation")
+	}
+	for _, fragment := range []string{"g.generation = old.previous_generation", "p.source_fetched_max = old.previous_source_fetched_max", "old.previous_activation_revision = toUInt64(4)",
+		"old.previous_activation_uuid = toUUID('" + activation.ActivationUUID + "')", "s.endpoint_rows=4", "proof.matching_surface_count!=3"} {
+		if !strings.Contains(reproof, fragment) {
+			t.Fatalf("reproof missing %q", fragment)
+		}
+	}
+	if strings.Contains(reproof, "g.generation>old.previous_generation") || strings.Contains(reproof, "__GENERATION_BOUNDARY__") {
+		t.Fatal("reproof must compare with the already activated generation")
+	}
+}
+
 func TestClickHouseDateTimeMSAcceptsJSONNumber(t *testing.T) {
 	got, err := clickHouseDateTimeMS(json.Number("300500"))
 	if err != nil || got != 300500 {

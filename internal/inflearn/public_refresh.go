@@ -574,7 +574,7 @@ func (s *Service) refreshPublicLectureViews(ctx context.Context, resume *firstPu
 		if err := s.verifyActivatedPointer(ctx, activation); err != nil {
 			return PublicRefreshReceipt{}, err
 		}
-		finalPreflight, err := s.runPublicationCandidatePreflight(ctx, generations, lease)
+		finalPreflight, err := s.runPublicationActiveReproof(ctx, generations, lease, activation)
 		if err != nil {
 			return PublicRefreshReceipt{}, err
 		}
@@ -1326,10 +1326,17 @@ func (s *Service) readbackSnapshot(ctx context.Context, topology map[string]int,
 }
 
 func (s *Service) runPublicationCandidatePreflight(ctx context.Context, generations map[string]int64, lease publicationLease) (map[string]generationEvidence, error) {
+	return s.runPublicationProof(ctx, generations, lease, renderPublicationCandidatePreflightSQL(generations, lease.FenceEpoch, lease.LeaseUUID))
+}
+
+func (s *Service) runPublicationActiveReproof(ctx context.Context, generations map[string]int64, lease publicationLease, activation activationEvidence) (map[string]generationEvidence, error) {
+	return s.runPublicationProof(ctx, generations, lease, renderPublicationActiveReproofSQL(generations, lease.FenceEpoch, lease.LeaseUUID, activation))
+}
+
+func (s *Service) runPublicationProof(ctx context.Context, generations map[string]int64, lease publicationLease, query string) (map[string]generationEvidence, error) {
 	if err := s.requireCurrentPublicationLease(ctx, lease, "public_candidate_preflight_lease"); err != nil {
 		return nil, err
 	}
-	query := renderPublicationCandidatePreflightSQL(generations, lease.FenceEpoch, lease.LeaseUUID)
 	rows, err := s.CHQueryRows(ctx, query+", max_execution_time = 120, "+lectureProjectionResources)
 	if err != nil {
 		return nil, newUpdateReadStateError("public_candidate_preflight", err)
