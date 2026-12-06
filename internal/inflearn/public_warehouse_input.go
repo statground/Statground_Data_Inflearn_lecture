@@ -155,7 +155,8 @@ func (s *Service) CheckWarehousePublicationInput(ctx context.Context, path strin
 	for surface, item := range input.Surfaces {
 		proof := item.ServingFingerprint
 		previous := pointers[surface]
-		if previous.Surface != surface || input.ServingGenerationMS <= previous.GenerationMS ||
+		if previous.Surface != surface || previous.ActivationRevision != input.PreviousActivationRevision ||
+			input.ServingGenerationMS <= previous.GenerationMS ||
 			proof.SourceFetchedMS <= previous.SourceFetchedMaxMS || proof.SourceFetchedMS > input.ServingGenerationMS ||
 			now-proof.SourceFetchedMS > publicationSourceFreshnessMillis {
 			return result, fmt.Errorf("warehouse publication input watermark is stale or has not advanced: %s", surface)
