@@ -52,7 +52,7 @@ func ReplayWarehouseSnapshots(input io.Reader) (ReplayWarehouseResult, error) {
 	scan := bufio.NewScanner(capped)
 	scan.Buffer(make([]byte, 64<<10), 8<<20)
 	batches := make(map[replayKey]map[string]string)
-	conflicts := make(map[replayKey]bool)
+	rejections := make(map[replayKey]string)
 	ingestionByBatch := make(map[replayKey]time.Time)
 	for line := 1; scan.Scan(); line++ {
 		var s warehouseSnapshot
@@ -62,8 +62,7 @@ func ReplayWarehouseSnapshots(input io.Reader) (ReplayWarehouseResult, error) {
 		fetched, ok := ParseDT64(s.FetchedAt)
 		sourceID, sourceLocale := ParseCourseIDAndLocale(s.SourceURL)
 		hash, hashErr := strconv.ParseUint(strings.Trim(string(s.PayloadHash), `"`), 10, 64)
-		if !ok || s.CourseID <= 0 || s.Locale == "" || sourceLocale != s.Locale ||
-			(sourceID > 0 && sourceID != s.CourseID) || hashErr != nil ||
+		if !ok || s.CourseID <= 0 || s.Locale == "" || hashErr != nil ||
 			s.PayloadJSON == "" || H64(s.PayloadJSON) != hash {
 			return ReplayWarehouseResult{}, fmt.Errorf("invalid snapshot evidence at line %d", line)
 		}
@@ -84,12 +83,20 @@ func ReplayWarehouseSnapshots(input io.Reader) (ReplayWarehouseResult, error) {
 			batch = make(map[string]string)
 			batches[key] = batch
 		}
+		// A historical locale can disagree with the original URL. Keep its
+		// capture for diagnosis and leave its L1 version quarantined.
+		if sourceLocale != s.Locale || (sourceID > 0 && sourceID != s.CourseID) {
+			rejections[key] = "source_identity_mismatch"
+			continue
+		}
 		kind := warehouseComponent(s.QueryKey, s.CourseID, s.Locale)
 		if kind == "" || s.StatusCode != "OK" {
 			continue
 		}
 		if old, exists := batch[kind]; exists && old != s.PayloadJSON {
-			conflicts[key] = true
+			if rejections[key] == "" {
+				rejections[key] = "conflicting_component"
+			}
 			continue
 		}
 		batch[kind] = s.PayloadJSON
@@ -125,10 +132,8 @@ func ReplayWarehouseSnapshots(input io.Reader) (ReplayWarehouseResult, error) {
 			"online": &fields.OnlineInfo, "meta": &fields.MetaInfo, "curriculum": &fields.Curriculum,
 			"discounts": &fields.DiscountsBest, "contents": &fields.Contents,
 		}
-		reason := ""
-		if conflicts[key] {
-			reason = "conflicting_component"
-		} else {
+		reason := rejections[key]
+		if reason == "" {
 			for kind, body := range batch {
 				decoder := json.NewDecoder(strings.NewReader(body))
 				decoder.UseNumber()

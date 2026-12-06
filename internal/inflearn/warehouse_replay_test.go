@@ -61,12 +61,16 @@ func TestReplayWarehouseQuarantinesIncompleteAndConflictingVersions(t *testing.T
 	source := warehouseTestSnapshot(t, 1, "/client/api/v1/course/1/online/info", status) +
 		warehouseTestSnapshot(t, 2, "/client/api/v1/course/2/online/info", status) +
 		warehouseTestSnapshot(t, 2, "/client/api/v1/course/2/online/info", other)
+	source += strings.Replace(warehouseTestSnapshot(t, 3, "/client/api/v1/course/3/online/info", status),
+		"www.inflearn.com/course/", "www.inflearn.com/ja/course/", 1)
 	result, err := ReplayWarehouseSnapshots(strings.NewReader(source))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Rows.CourseDim) != 0 || len(result.Quarantined) != 2 ||
-		result.Quarantined[0].Reason != "incomplete_online_or_meta" || result.Quarantined[1].Reason != "conflicting_component" {
+	if len(result.Rows.CourseDim) != 0 || len(result.Quarantined) != 3 ||
+		result.Quarantined[0].Reason != "incomplete_online_or_meta" ||
+		result.Quarantined[1].Reason != "conflicting_component" ||
+		result.Quarantined[2].Reason != "source_identity_mismatch" {
 		t.Fatalf("unexpected quarantine: %#v", result)
 	}
 }
