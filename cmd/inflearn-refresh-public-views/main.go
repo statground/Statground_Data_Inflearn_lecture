@@ -16,6 +16,8 @@ func main() {
 	checkOnly := flag.Bool("check-only", false, "read publication prerequisites without writing or refreshing")
 	checkReadersOnly := flag.Bool("check-readers-only", false, "read the DB reader inventory and authenticated process states")
 	warehouseInput := flag.String("check-warehouse-input", "", "check a private HDD publication input against the live serving boundary")
+	warehouseStage := flag.String("stage-warehouse-input", "", "write complete HDD serving snapshots without publishing them")
+	warehousePlacement := flag.String("warehouse-hdd-placement", "", "sealed operating storage proof for the warehouse snapshot writer")
 	resumePath := flag.String("resume-first-publication", "", "private checkpoint for an interrupted first publication")
 	recoverReaders := flag.Bool("recover-first-publication-readers", false, "reconcile unactivated readers under the checkpoint lease")
 	reconcileActivated := flag.String("reconcile-activated-readers", "", "finish the reader handoff for this committed activation UUID under its existing lease")
@@ -23,7 +25,9 @@ func main() {
 	if flag.NArg() != 0 || (*checkReadersOnly && (*checkOnly || *resumePath != "")) ||
 		(*recoverReaders && (*checkOnly || *checkReadersOnly || *resumePath == "")) ||
 		(*reconcileActivated != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders)) ||
-		(*warehouseInput != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders || *reconcileActivated != "")) {
+		(*warehouseInput != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders || *reconcileActivated != "")) ||
+		((*warehouseStage != "") != (*warehousePlacement != "")) ||
+		(*warehouseStage != "" && (*warehouseInput != "" || *checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders || *reconcileActivated != "")) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -33,6 +37,18 @@ func main() {
 		os.Exit(1)
 	}
 	svc := inflearn.NewService(cfg)
+	if *warehouseStage != "" {
+		receipt, err := svc.StageWarehouseSnapshots(context.Background(), *warehouseStage, *warehousePlacement)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(receipt); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *reconcileActivated != "" {
 		if err := svc.ReconcileActivatedLectureReaders(context.Background(), *reconcileActivated); err != nil {
 			fmt.Fprintln(os.Stderr, err)

@@ -55,25 +55,30 @@ const maxWarehouseInputBytes = 32 << 10
 
 func readWarehousePublicationInput(path string) (warehousePublicationInput, error) {
 	var input warehousePublicationInput
+	err := readPrivateWarehouseJSON(path, &input)
+	return input, err
+}
+
+func readPrivateWarehouseJSON(path string, target any) error {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxWarehouseInputBytes {
-		return input, fmt.Errorf("invalid warehouse publication input file")
+		return fmt.Errorf("invalid warehouse publication input file")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return input, fmt.Errorf("open warehouse publication input")
+		return fmt.Errorf("open warehouse publication input")
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return input, fmt.Errorf("warehouse publication input changed during open")
+		return fmt.Errorf("warehouse publication input changed during open")
 	}
 	decoder := json.NewDecoder(io.LimitReader(file, maxWarehouseInputBytes+1))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-		return input, fmt.Errorf("invalid warehouse publication input JSON")
+	if err := decoder.Decode(target); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return fmt.Errorf("invalid warehouse publication input JSON")
 	}
-	return input, nil
+	return nil
 }
 
 var warehouseServingDestinations = map[string]string{
@@ -124,11 +129,15 @@ func (input warehousePublicationInput) validate() error {
 // CheckWarehousePublicationInput checks the sealed warehouse generation against
 // the current activation, source authority and freshness. It acquires no lease.
 func (s *Service) CheckWarehousePublicationInput(ctx context.Context, path string) (WarehouseInputPreflight, error) {
-	var result WarehouseInputPreflight
 	input, err := readWarehousePublicationInput(path)
 	if err != nil {
-		return result, err
+		return WarehouseInputPreflight{}, err
 	}
+	return s.checkWarehousePublicationInput(ctx, input)
+}
+
+func (s *Service) checkWarehousePublicationInput(ctx context.Context, input warehousePublicationInput) (WarehouseInputPreflight, error) {
+	var result WarehouseInputPreflight
 	if err := input.validate(); err != nil {
 		return result, err
 	}
@@ -140,16 +149,28 @@ func (s *Service) CheckWarehousePublicationInput(ctx context.Context, path strin
 		preflight.SourceAuthorityRevision != input.SourceAuthorityRevision {
 		return result, fmt.Errorf("warehouse publication input predates the current activation or authority")
 	}
-	pointers, _, err := s.readPublicationPointer(ctx, "warehouse_input_preflight")
+	keys, err := s.checkWarehouseInputWatermarks(ctx, input)
 	if err != nil {
 		return result, err
+	}
+	return WarehouseInputPreflight{
+		PublicRefreshPreflight: preflight,
+		WarehouseGeneration:    input.WarehouseGeneration, ServingGenerationMS: input.ServingGenerationMS,
+		SurfaceKeys: keys,
+	}, nil
+}
+
+func (s *Service) checkWarehouseInputWatermarks(ctx context.Context, input warehousePublicationInput) (map[string]uint64, error) {
+	pointers, _, err := s.readPublicationPointer(ctx, "warehouse_input_preflight")
+	if err != nil {
+		return nil, err
 	}
 	now, err := s.readServerTimeMS(ctx)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	if input.ServingGenerationMS > now || len(pointers) != len(input.Surfaces) {
-		return result, fmt.Errorf("warehouse publication input time or pointer inventory differs")
+		return nil, fmt.Errorf("warehouse publication input time or pointer inventory differs")
 	}
 	keys := make(map[string]uint64, len(input.Surfaces))
 	for surface, item := range input.Surfaces {
@@ -159,13 +180,9 @@ func (s *Service) CheckWarehousePublicationInput(ctx context.Context, path strin
 			input.ServingGenerationMS <= previous.GenerationMS ||
 			proof.SourceFetchedMS <= previous.SourceFetchedMaxMS || proof.SourceFetchedMS > input.ServingGenerationMS ||
 			now-proof.SourceFetchedMS > publicationSourceFreshnessMillis {
-			return result, fmt.Errorf("warehouse publication input watermark is stale or has not advanced: %s", surface)
+			return nil, fmt.Errorf("warehouse publication input watermark is stale or has not advanced: %s", surface)
 		}
 		keys[surface] = proof.UniqueKeys
 	}
-	return WarehouseInputPreflight{
-		PublicRefreshPreflight: preflight,
-		WarehouseGeneration:    input.WarehouseGeneration, ServingGenerationMS: input.ServingGenerationMS,
-		SurfaceKeys: keys,
-	}, nil
+	return keys, nil
 }
