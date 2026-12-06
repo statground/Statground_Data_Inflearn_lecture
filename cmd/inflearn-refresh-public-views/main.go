@@ -15,13 +15,15 @@ import (
 func main() {
 	checkOnly := flag.Bool("check-only", false, "read publication prerequisites without writing or refreshing")
 	checkReadersOnly := flag.Bool("check-readers-only", false, "read the DB reader inventory and authenticated process states")
+	warehouseInput := flag.String("check-warehouse-input", "", "check a private HDD publication input against the live serving boundary")
 	resumePath := flag.String("resume-first-publication", "", "private checkpoint for an interrupted first publication")
 	recoverReaders := flag.Bool("recover-first-publication-readers", false, "reconcile unactivated readers under the checkpoint lease")
 	reconcileActivated := flag.String("reconcile-activated-readers", "", "finish the reader handoff for this committed activation UUID under its existing lease")
 	flag.Parse()
 	if flag.NArg() != 0 || (*checkReadersOnly && (*checkOnly || *resumePath != "")) ||
 		(*recoverReaders && (*checkOnly || *checkReadersOnly || *resumePath == "")) ||
-		(*reconcileActivated != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders)) {
+		(*reconcileActivated != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders)) ||
+		(*warehouseInput != "" && (*checkOnly || *checkReadersOnly || *resumePath != "" || *recoverReaders || *reconcileActivated != "")) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -55,10 +57,14 @@ func main() {
 		fmt.Println(`{"status":"reader_reconciliation_completed"}`)
 		return
 	}
-	if *checkOnly || *checkReadersOnly {
+	if *checkOnly || *checkReadersOnly || *warehouseInput != "" {
 		var preflight any
 		var checkErr error
-		if *checkReadersOnly {
+		if *warehouseInput != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			preflight, checkErr = svc.CheckWarehousePublicationInput(ctx, *warehouseInput)
+			cancel()
+		} else if *checkReadersOnly {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			preflight, checkErr = svc.CheckPublicationReaders(ctx)
 			cancel()
