@@ -15,6 +15,7 @@ type CourseObservation struct {
 	Locale, SourceRef, SourceURL, SpokenLanguage string
 	PracticeIDs                                  []string
 	FirstSeen, LastSeen, LastChanged             time.Time
+	SourceUpdatedAt, LastWithdrawal              time.Time
 	Revision, Availability                       string
 	DisplayHash                                  uint64
 	Fields                                       map[string]string
@@ -49,7 +50,8 @@ func Observe(in ObservationInput) (Delta, error) {
 	state := CourseObservation{CourseID: c.CourseID, Locale: c.Locale, SourceRef: ref, PracticeIDs: in.PracticeIDs, FirstSeen: time.Time{}}
 	if in.Previous != nil {
 		state = *in.Previous
-		if state.SourceRef != ref || state.CourseID != c.CourseID || state.Locale != c.Locale || in.At.Before(state.LastSeen) || in.At.Before(state.LastChanged) {
+		if state.SourceRef != ref || state.CourseID != c.CourseID || state.Locale != c.Locale ||
+			in.At.Before(state.LastSeen) || in.At.Before(state.LastChanged) || in.At.Before(state.LastWithdrawal) {
 			return Delta{}, fmt.Errorf("identity or time regression")
 		}
 	}
@@ -64,9 +66,35 @@ func Observe(in ObservationInput) (Delta, error) {
 		state.PracticeIDs = slices.Clone(in.PracticeIDs)
 	}
 	out := Delta{EventID: UUIDv7String(in.At), State: state}
-	switch in.Outcome {
-	case "search_missing", "temporary":
+	if in.Outcome == "search_missing" || in.Outcome == "temporary" {
 		return out, nil // Lack of evidence cannot advance last seen or end a course.
+	}
+	d := asMap(c.OnlineInfo["data"])
+	if id := asInt(d["id"]); id > 0 && id != c.CourseID {
+		return Delta{}, fmt.Errorf("provider identity mismatch")
+	}
+	// Capture order alone cannot distinguish a delayed provider revision.
+	updated, known := ParseDT64(asString(d["lastUpdatedAt"]))
+	status := asString(d["status"])
+	if in.Outcome == "observed" && status != "" && status != "PUBLISH" {
+		in.Outcome = "restricted"
+		if status == "DELETED" || state.Availability == "deleted" {
+			in.Outcome = "deleted"
+		}
+	}
+	// A restrictive observation can carry the older edit time of the
+	// original listing. Close immediately without lowering the high-water mark.
+	if known {
+		if updated.Before(state.SourceUpdatedAt) {
+			if in.Outcome != "restricted" && in.Outcome != "deleted" {
+				return Delta{}, fmt.Errorf("provider revision regression")
+			}
+		} else {
+			out.State.SourceUpdatedAt = updated
+		}
+	}
+	withdrawn := state.Availability == "restricted" || state.Availability == "deleted"
+	switch in.Outcome {
 	case "restricted", "deleted":
 		if in.Previous == nil {
 			return Delta{}, fmt.Errorf("unlinked status")
@@ -76,18 +104,25 @@ func Observe(in ObservationInput) (Delta, error) {
 			out.State.LastChanged = in.At
 		}
 		out.State.Availability = in.Outcome
+		out.State.LastWithdrawal = in.At
 		return out, nil
 	case "observed":
+		if withdrawn {
+			closedAt := state.LastWithdrawal
+			if closedAt.IsZero() {
+				closedAt = state.LastChanged // Previously retained observations.
+			}
+			if status != "PUBLISH" || !in.At.After(closedAt) || !known ||
+				updated.After(in.At) || !updated.After(closedAt) || !updated.After(state.SourceUpdatedAt) {
+				return Delta{}, fmt.Errorf("restoration requires newer published source")
+			}
+		}
 	default:
 		return Delta{}, fmt.Errorf("unknown outcome")
 	}
-	d := asMap(c.OnlineInfo["data"])
 	m := asMap(c.MetaInfo["data"])
 	if d == nil || m == nil || asString(d["title"]) == "" {
 		return Delta{}, fmt.Errorf("partial source")
-	}
-	if id := asInt(d["id"]); id > 0 && id != c.CourseID {
-		return Delta{}, fmt.Errorf("provider identity mismatch")
 	}
 	// Keep volatile metrics out of revision and retain absence instead of inferring a free course.
 	fields := map[string]string{}
@@ -103,6 +138,15 @@ func Observe(in ObservationInput) (Delta, error) {
 	}
 	if c.DiscountsBest != nil {
 		fields["discount"] = fingerprint(c.DiscountsBest["data"])
+	}
+	rows := buildCourseRows(&c, in.At)
+	if _, present := asMap(c.Curriculum["data"])["curriculum"].([]any); present {
+		// Use ordered unit content, never the capture timestamp or summary counts.
+		units := make([]any, 0, len(rows.CurriculumUnit))
+		for _, unit := range rows.CurriculumUnit {
+			units = append(units, unit["unit_hash"])
+		}
+		fields["curriculum"] = fingerprint(units)
 	}
 	if c.SourceURL != "" {
 		out.State.SourceURL = c.SourceURL
@@ -143,7 +187,7 @@ func Observe(in ObservationInput) (Delta, error) {
 	if len(out.Changes) > 0 {
 		out.State.LastChanged = in.At
 	}
-	row := buildCourseRows(&c, in.At).CourseDim[0]
+	row := rows.CourseDim[0]
 	display := displayTranslationCandidate{CourseID: c.CourseID, SourceLocale: c.Locale,
 		Title: asString(row["title"]), Description: asString(row["description"]), CategoryMainTitle: asString(row["category_main_title"]),
 		CategorySubTitle: asString(row["category_sub_title"]), LevelCode: asString(row["level_code"]), Keywords: asString(row["keywords"])}
@@ -157,6 +201,14 @@ func Observe(in ObservationInput) (Delta, error) {
 			}
 			if _, known := state.Fields[key]; known {
 				if _, provided := src[key]; !provided {
+					if withdrawn {
+						return Delta{}, fmt.Errorf("incomplete restoration")
+					}
+					for _, field := range []string{"title", "description", "category", "levels", "keywords"} {
+						if slices.Contains(out.Changes, field) {
+							return Delta{}, fmt.Errorf("incomplete display revision")
+						}
+					}
 					out.State.DisplayHash = state.DisplayHash
 					return out, nil
 				}
