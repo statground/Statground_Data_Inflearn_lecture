@@ -116,6 +116,96 @@ class Server(unittest.TestCase):
         # A zero exit does not replace independent owner readback.
         self.assertFalse(result["public_verified"])
 
+    def test_unconfirmed_translation_keeps_writer_pending(self):
+        for mode in ("translations", "collect"):
+            for failure in ("exit", "unconfirmed", "missing_readback"):
+                with self.subTest(mode=mode, failure=failure):
+                    self.order.clear()
+
+                    @contextmanager
+                    def guard(name, *_):
+                        ok = failure != "missing_readback" or name != "translate"
+                        yield SimpleNamespace(credentials={}, verify=lambda: ok)
+
+                    def execute(name, *_):
+                        self.order.append(name)
+                        if name != "translate":
+                            return True
+                        return {"exit": False, "unconfirmed": "pending", "missing_readback": True}[failure]
+
+                    self.guard = guard
+                    self.execute = execute
+                    result = self.run_job(mode)
+                    self.assertEqual(result["reason"], "reconcile_required")
+                    self.assertIs(result["translation_verified"], False)
+                    self.assertEqual(self.order.count("translate"), 1)
+                    self.assertNotIn("public", self.order)
+                    self.assertNotIn("freshness", self.order)
+                    self.assertNotIn("public_verified", result)
+                    if mode == "collect":
+                        self.assertIs(result["source_verified"], True)
+                        self.assertIs(result["practice_verified"], True)
+                        self.assertEqual(result["missing"], 2)
+
+    def test_only_explicit_admission_and_capacity_allow_execution(self):
+        for mode in ("collect", "translations", "readers"):
+            with self.subTest(mode=mode):
+                self.order.clear()
+                self.admit = lambda *_: "pending"
+                self.assertEqual(self.run_job(mode), {"reason": "paused"})
+                self.assertEqual(self.order, [])
+        self.admit = lambda *_: True
+        for mode in ("collect", "translations"):
+            with self.subTest(pressure=mode):
+                self.order.clear()
+                self.pressure = lambda *_: "unconfirmed"
+                self.assertEqual(self.run_job(mode), {"reason": "verification_failed"})
+                self.assertEqual(self.order, [])
+        self.pressure = lambda mode, *_: "pending" if mode == "public" else True
+        self.assertNotIn("public_verified", self.run_job("collect"))
+        self.assertNotIn("freshness", self.order)
+
+    def test_non_boolean_execution_cannot_confirm_a_stage(self):
+        @contextmanager
+        def guard(*_):
+            yield SimpleNamespace(credentials={}, verify=lambda: True)
+
+        self.guard = guard
+        for name in ("new", "update", "readers", "freshness"):
+            with self.subTest(stage=name):
+                self.execute = lambda stage, *_: "pending" if stage == name else True
+                result = self.run_job("readers" if name == "readers" else "collect")
+                if name in ("new", "update"):
+                    self.assertEqual(result["reason"], "reconcile_required")
+                    self.assertNotIn("source_verified", result)
+                else:
+                    key = "readers_verified" if name == "readers" else "public_verified"
+                    self.assertIs(result[key], False)
+
+    def test_owner_receipt_is_scoped_to_the_freshness_check(self):
+        seen = []
+
+        @contextmanager
+        def guard(*_):
+            yield SimpleNamespace(
+                credentials={"PUBLIC_REFRESH_RUN_UUID": "unrelated"},
+                verify=lambda: True,
+            )
+
+        def execute(name, env, _):
+            seen.append((name, env.get("PUBLIC_REFRESH_RUN_UUID")))
+            return True
+
+        self.guard = guard
+        self.execute = execute
+        self.publication_receipt = lambda *_: "018f0000-0000-7000-8000-000000000010"
+        self.assertIs(self.run_job("collect")["public_verified"], True)
+        self.assertEqual(
+            seen,
+            [("new", None), ("update", None), ("translate", None),
+             ("freshness", "018f0000-0000-7000-8000-000000000010")],
+        )
+
     def test_replay_resume_and_drift(self):
         import hashlib
         import json
