@@ -70,9 +70,9 @@ class InflearnJob:
 
     def __call__(self, plan, execution, save, timeout):
         mode = plan.mode
-        if mode not in ("readers", "collect", "translations") or not self.owner.admit(
+        if mode not in ("readers", "collect", "translations") or self.owner.admit(
             plan, execution
-        ):
+        ) is not True:
             return {"reason": "paused"}
         deadline = time.monotonic() + min(timeout, 600 if mode == "readers" else 6000)
         metrics = {"reason": "processed"}
@@ -95,16 +95,18 @@ class InflearnJob:
                 env["INFLEARN_TRANSLATION_MAX_PER_RUN"] = (
                     "12" if mode == "translations" else "80"
                 )
-                if refresh_id:
+                # A prior invocation's receipt must never flow into a writer.
+                env.pop("PUBLIC_REFRESH_RUN_UUID", None)
+                if name == "freshness" and refresh_id:
                     env["PUBLIC_REFRESH_RUN_UUID"] = refresh_id
-                if not self.execute(name, env, remaining()):
+                if self.execute(name, env, remaining()) is not True:
                     return False
                 return guard.verify() is True
 
         if mode == "readers":
             metrics["readers_verified"] = stage("readers")
             return metrics
-        if not self.owner.pressure(mode, remaining()):
+        if self.owner.pressure(mode, remaining()) is not True:
             return {"reason": "verification_failed"}
         if mode == "collect":
             for name in ("new", "update"):
@@ -136,11 +138,13 @@ class InflearnJob:
                 return {**metrics, "reason": "verification_failed"}
         metrics["translation_verified"] = stage("translate")
         if not metrics["translation_verified"]:
-            return {**metrics, "reason": "verification_failed"}
+            # A failed command or missing readback can follow a partial write.
+            # Keep the collection journal active until its owner reconciles it.
+            return {**metrics, "reason": "reconcile_required"}
         if mode == "collect":
             save("normalized", metrics)
             receipt = self.owner.publication_receipt(execution, remaining())
-            if receipt and self.owner.pressure("public", remaining()):
+            if receipt and self.owner.pressure("public", remaining()) is True:
                 metrics["public_verified"] = stage("freshness", receipt)
         return metrics
 
