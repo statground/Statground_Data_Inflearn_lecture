@@ -44,7 +44,7 @@ func TestSourceAuthorityRejectsStaleWriter(t *testing.T) {
 	defer server.Close()
 	svc := testClickHouseService(t, server)
 	events := []sourceAuthorityEvent{{CourseID: 10, Locale: "ko", Status: "PUBLISH", SourceFetched: time.UnixMilli(1000).In(KST)}}
-	_, err := svc.rejectOrRemoveStaleSourceAuthorityEvents(context.Background(), events)
+	_, _, err := svc.pendingSourceAuthorityEvents(context.Background(), events)
 	if err == nil || !strings.Contains(err.Error(), "stale_writer_rejected") {
 		t.Fatalf("stale writer error=%v", err)
 	}
@@ -211,6 +211,12 @@ func TestRestrictiveSourceAuthorityDoesNotAckUndrainedRead(t *testing.T) {
 }
 
 func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.T) {
+	for _, scenario := range []string{"first", "resume", "race"} {
+		t.Run(scenario, func(t *testing.T) { checkWithdrawalAck(t, scenario) })
+	}
+}
+
+func checkWithdrawalAck(t *testing.T, scenario string) {
 	fetchedAt := "2026-09-20 12:00:00.000"
 	oldPoll, oldTimeout := sourceAuthorityDrainPoll, sourceAuthorityDrainTimeout
 	sourceAuthorityDrainPoll, sourceAuthorityDrainTimeout = time.Millisecond, 100*time.Millisecond
@@ -230,6 +236,11 @@ func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.
 	operationUUID := ""
 	event := capturedEvent{}
 	latestReads, admissionReads, drainReads := 0, 0, 0
+	fences, inserts := 0, 0
+	leak := int64(0)
+	if scenario == "resume" {
+		leak = 1
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query, body := clickHouseTestRequest(r)
 		switch {
@@ -237,6 +248,14 @@ func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.
 			writeCHRows(w, publicationTopologyRows())
 		case strings.Contains(query, "v_inflearn_public_catalog_source_authority_latest_local"):
 			latestReads++
+			if scenario == "race" && fenceInserted {
+				writeCHRows(w, []map[string]any{{
+					"course_id": 10, "locale": "ko", "authority_revision": 2,
+					"operation_uuid": testActivationUUID, "status": "HIDE",
+					"source_fetched_ms": mustParseTestTime(t, fetchedAt).UnixMilli(),
+				}})
+				return
+			}
 			if !eventInserted {
 				writeCHRows(w, nil)
 				return
@@ -260,6 +279,7 @@ func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.
 				t.Fatal(err)
 			}
 			operationUUID = asString(row["operation_uuid"])
+			fences++
 			fenceInserted = true
 			w.WriteHeader(http.StatusOK)
 		case strings.Contains(query, "inflearn_public_catalog_source_authority_fence_local"):
@@ -268,13 +288,14 @@ func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.
 			if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &event); err != nil {
 				t.Fatal(err)
 			}
+			inserts++
 			eventInserted = true
 			w.WriteHeader(http.StatusOK)
 		case strings.Contains(query, "inflearn_public_catalog_source_authority_local"):
 			writeCHRows(w, sourceAuthorityEventReadbackRows(1))
 		case strings.Contains(query, "FROM clusterAllReplicas") && strings.Contains(query, "system.one"):
 			admissionReads++
-			writeCHRows(w, sourceAuthorityAdmissionRows(0))
+			writeCHRows(w, sourceAuthorityAdmissionRows(leak))
 		case strings.Contains(query, "system.processes"):
 			drainReads++
 			active := int64(0)
@@ -292,14 +313,33 @@ func TestRestrictiveSourceAuthorityClosesAdmissionAndDrainsBeforeAck(t *testing.
 	svc.Cfg.PublicationWriterID = "gha-source:test"
 	svc.Cfg.PublicationCHUser = "publisher"
 	svc.Cfg.PublicationCHPassword = "publisher-password"
-	err := svc.publishSourceAuthorityEvents(context.Background(), []map[string]any{{
+	rows := []map[string]any{{
 		"course_id": 10, "locale": "ko", "status": "HIDE", "fetched_at": fetchedAt,
-	}})
-	if err != nil {
+	}}
+	if scenario == "race" {
+		err := svc.publishSourceAuthorityEvents(context.Background(), rows)
+		if err == nil || !strings.Contains(err.Error(), "authority_changed_during_fence") || inserts != 0 {
+			t.Fatalf("competing event was not fenced: inserts=%d err=%v", inserts, err)
+		}
+		return
+	}
+	wantAdmission := 2
+	if scenario == "resume" {
+		// The authority event was recorded, but its admission proof failed.
+		for attempt := 1; attempt <= 2; attempt++ {
+			err := svc.publishSourceAuthorityEvents(context.Background(), rows)
+			if err == nil || !strings.Contains(err.Error(), "withdrawal_still_admitted") {
+				t.Errorf("attempt %d acknowledged a visible withdrawal: %v", attempt, err)
+			}
+		}
+		leak = 0
+		wantAdmission += 2
+	}
+	if err := svc.publishSourceAuthorityEvents(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
-	if latestReads < 4 || admissionReads != 2 || drainReads != 2 || !eventInserted {
-		t.Fatalf("latest=%d admission=%d drain=%d event=%t", latestReads, admissionReads, drainReads, eventInserted)
+	if latestReads < 4 || admissionReads != wantAdmission || drainReads != 2 || fences != 1 || inserts != 1 {
+		t.Fatalf("latest=%d admission=%d drain=%d fences=%d events=%d", latestReads, admissionReads, drainReads, fences, inserts)
 	}
 }
 

@@ -24,6 +24,7 @@ type sourceAuthorityEvent struct {
 	Locale        string
 	Status        string
 	SourceFetched time.Time
+	SourceUpdated time.Time // Local input evidence only, not an authority column.
 	AuthorityRev  uint64
 	OperationUUID string
 	EventUUID     string
@@ -66,8 +67,8 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 	if err != nil {
 		return err
 	}
-	events, err = client.rejectOrRemoveStaleSourceAuthorityEvents(ctx, events)
-	if err != nil || len(events) == 0 {
+	events, restrictive, err := client.pendingSourceAuthorityEvents(ctx, events)
+	if err != nil || (len(events) == 0 && len(restrictive) == 0) {
 		return err
 	}
 
@@ -75,7 +76,7 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 	if err != nil {
 		return err
 	}
-	if currentRevision == ^uint64(0) {
+	if len(events) > 0 && currentRevision == ^uint64(0) {
 		return stateError("degraded", "source_authority_fence", "authority_revision_exhausted")
 	}
 	serverMS, err := client.readServerTimeMS(ctx)
@@ -83,6 +84,16 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 		return newUpdateReadStateError("source_authority_time", err)
 	}
 	recordedAt := time.UnixMilli(serverMS).In(KST)
+	// An event can survive a failed admission check. Reuse its identity but
+	// require a fresh drain and final proof, including in a mixed batch.
+	for _, prior := range restrictive {
+		if prior.AuthorityRev > currentRevision {
+			return stateError("degraded", "source_authority_fence_preflight", "authority_revision_regressed")
+		}
+	}
+	if len(events) == 0 {
+		return client.verifyWithdrawal(ctx, topology, restrictive, recordedAt)
+	}
 	for _, event := range events {
 		if event.SourceFetched.After(recordedAt) {
 			recordedAt = event.SourceFetched
@@ -102,8 +113,12 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 	}
 	// A newer event may have won while this writer acquired its fence. Recheck
 	// immediately before the event INSERT so stale content cannot regain admission.
-	if _, err := client.rejectOrRemoveStaleSourceAuthorityEvents(ctx, events); err != nil {
+	pending, _, err := client.pendingSourceAuthorityEvents(ctx, events)
+	if err != nil {
 		return err
+	}
+	if len(pending) != len(events) {
+		return stateError("degraded", "source_authority_stale_check", "authority_changed_during_fence")
 	}
 	if err := client.insertAndReadbackSourceAuthorityEvents(ctx, topology, events); err != nil {
 		return err
@@ -119,12 +134,15 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 		return stateError("degraded", "source_authority_fence_post_event", "authority_revision_regressed")
 	}
 
-	restrictive := make([]sourceAuthorityEvent, 0, len(events))
 	for _, event := range events {
 		if event.restrictive() {
 			restrictive = append(restrictive, event)
 		}
 	}
+	return client.verifyWithdrawal(ctx, topology, restrictive, recordedAt)
+}
+
+func (client *Service) verifyWithdrawal(ctx context.Context, topology map[string]int, restrictive []sourceAuthorityEvent, recordedAt time.Time) error {
 	if len(restrictive) == 0 {
 		return nil
 	}
@@ -144,6 +162,7 @@ func (s *Service) publishSourceAuthorityEvents(ctx context.Context, courseRows [
 
 func sourceAuthorityEventsFromCourseRows(rows []map[string]any) ([]sourceAuthorityEvent, error) {
 	byKey := map[string]sourceAuthorityEvent{}
+	withdrawals := map[string]sourceAuthorityEvent{}
 	for _, row := range rows {
 		if row == nil {
 			return nil, stateError("degraded", "source_authority_event", "nil_event")
@@ -157,7 +176,11 @@ func sourceAuthorityEventsFromCourseRows(rows []map[string]any) ([]sourceAuthori
 			return nil, stateError("degraded", "source_authority_event", "nil_event")
 		}
 		key := strconv.Itoa(courseID) + "\x00" + locale
-		event := sourceAuthorityEvent{CourseID: courseID, Locale: locale, Status: status, SourceFetched: fetched}
+		updated, _ := ParseDT64(asString(row["last_updated_at"]))
+		event := sourceAuthorityEvent{CourseID: courseID, Locale: locale, Status: status, SourceFetched: fetched, SourceUpdated: updated}
+		if event.restrictive() && fetched.After(withdrawals[key].SourceFetched) {
+			withdrawals[key] = event
+		}
 		if previous, exists := byKey[key]; exists {
 			if fetched.Before(previous.SourceFetched) {
 				continue
@@ -172,7 +195,11 @@ func sourceAuthorityEventsFromCourseRows(rows []map[string]any) ([]sourceAuthori
 		return nil, stateError("degraded", "source_authority_event", "nil_event")
 	}
 	out := make([]sourceAuthorityEvent, 0, len(byKey))
-	for _, event := range byKey {
+	for key, event := range byKey {
+		// The same batch can contain a stale page fetched after a withdrawal.
+		if closed, ok := withdrawals[key]; ok && !event.restrictive() && !event.SourceUpdated.After(closed.SourceFetched) {
+			event = closed
+		}
 		out = append(out, event)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -195,9 +222,15 @@ func sourceAuthorityKeyPredicate(events []sourceAuthorityEvent) string {
 func (s *Service) readLatestSourceAuthorityEvents(ctx context.Context, events []sourceAuthorityEvent) (map[string]map[string]any, error) {
 	rows, err := s.CHQueryRows(ctx, fmt.Sprintf(`SELECT course_id,locale,authority_revision,
 		toString(operation_uuid) AS operation_uuid,toString(event_uuid) AS event_uuid,status,
-		toUnixTimestamp64Milli(source_fetched_at) AS source_fetched_ms
+		toUnixTimestamp64Milli(source_fetched_at) AS source_fetched_ms,
+        ifNull(last_closed_ms, 0) AS withdrawal_ms
 		FROM lecture_publication.v_inflearn_public_catalog_source_authority_latest_local
-		WHERE %s SETTINGS max_threads=1,max_execution_time=15`, sourceAuthorityKeyPredicate(events)))
+		LEFT JOIN (
+            SELECT course_id,locale,max(toUnixTimestamp64Milli(source_fetched_at)) AS last_closed_ms
+            FROM lecture_publication.inflearn_public_catalog_source_authority_local
+            WHERE %s AND status != 'PUBLISH' GROUP BY course_id,locale
+        ) USING (course_id,locale)
+        WHERE %s SETTINGS max_threads=1,max_execution_time=15,read_overflow_mode='throw'`, sourceAuthorityKeyPredicate(events), sourceAuthorityKeyPredicate(events)))
 	if err != nil {
 		return nil, err
 	}
@@ -212,12 +245,12 @@ func (s *Service) readLatestSourceAuthorityEvents(ctx context.Context, events []
 	return out, nil
 }
 
-func (s *Service) rejectOrRemoveStaleSourceAuthorityEvents(ctx context.Context, events []sourceAuthorityEvent) ([]sourceAuthorityEvent, error) {
+func (s *Service) pendingSourceAuthorityEvents(ctx context.Context, events []sourceAuthorityEvent) ([]sourceAuthorityEvent, []sourceAuthorityEvent, error) {
 	latest, err := s.readLatestSourceAuthorityEvents(ctx, events)
 	if err != nil {
-		return nil, newUpdateReadStateError("source_authority_stale_check", err)
+		return nil, nil, newUpdateReadStateError("source_authority_stale_check", err)
 	}
-	out := make([]sourceAuthorityEvent, 0, len(events))
+	var out, withdrawals []sourceAuthorityEvent
 	for _, event := range events {
 		key := strconv.Itoa(event.CourseID) + "\x00" + event.Locale
 		row, exists := latest[key]
@@ -227,17 +260,46 @@ func (s *Service) rejectOrRemoveStaleSourceAuthorityEvents(ctx context.Context, 
 		}
 		latestMS := asInt64(row["source_fetched_ms"])
 		if latestMS > event.SourceFetched.UnixMilli() {
-			return nil, stateError("degraded", "source_authority_stale_check", "stale_writer_rejected")
+			return nil, nil, stateError("degraded", "source_authority_stale_check", "stale_writer_rejected")
+		}
+		// The latest row may already be PUBLISH after a restoration. Preserve
+		// the last restrictive observation across restarts and equal-time retries.
+		if !event.restrictive() {
+			closed := asInt64(row["withdrawal_ms"])
+			if asString(row["status"]) == "PUBLISH" {
+				v, parseErr := exactUint64(row["withdrawal_ms"])
+				if parseErr != nil || uint64(closed) != v {
+					return nil, nil, stateError("degraded", "source_authority_stale_check", "invalid_withdrawal_history")
+				}
+			}
+			if latestMS <= 0 || asString(row["status"]) == "" || closed < 0 {
+				return nil, nil, stateError("degraded", "source_authority_stale_check", "invalid_authority_time")
+			}
+			if asString(row["status"]) != "PUBLISH" && latestMS > closed {
+				closed = latestMS
+			}
+			if closed > 0 && (event.SourceFetched.UnixMilli() <= closed || event.SourceUpdated.UnixMilli() <= closed || event.SourceUpdated.After(event.SourceFetched)) {
+				return nil, nil, stateError("degraded", "source_authority_stale_check", "stale_restoration")
+			}
 		}
 		if latestMS == event.SourceFetched.UnixMilli() {
 			if asString(row["status"]) != event.Status {
-				return nil, stateError("degraded", "source_authority_stale_check", "conflicting_same_time_event")
+				return nil, nil, stateError("degraded", "source_authority_stale_check", "conflicting_same_time_event")
+			}
+			if event.restrictive() {
+				rev, parseErr := exactUint64(row["authority_revision"])
+				op := asString(row["operation_uuid"])
+				if parseErr != nil || rev == 0 || !isCanonicalUUID(op) {
+					return nil, nil, stateError("degraded", "source_authority_stale_check", "invalid_withdrawal_identity")
+				}
+				event.AuthorityRev, event.OperationUUID = rev, op
+				withdrawals = append(withdrawals, event)
 			}
 			continue
 		}
 		out = append(out, event)
 	}
-	return out, nil
+	return out, withdrawals, nil
 }
 
 func (s *Service) readSourceAuthorityRevision(ctx context.Context, topology map[string]int, phase string) (uint64, string, error) {
@@ -348,6 +410,25 @@ func (s *Service) insertAndReadbackSourceAuthorityEvents(ctx context.Context, to
 		sourceAuthorityEventTable, clickHouseColumnList(columns), QuoteSQLString(token))
 	var insertErr error
 	for attempt := 0; attempt <= publicationMutationReconcileAttempts; attempt++ {
+		if attempt > 0 {
+			// Never replay a publication after a competing withdrawal or fence.
+			for _, event := range events {
+				if event.restrictive() {
+					continue
+				}
+				rev, op, e := s.readSourceAuthorityRevision(ctx, topology, "source_authority_retry")
+				if e != nil {
+					return e
+				}
+				if rev != event.AuthorityRev || op != event.OperationUUID {
+					return stateError("degraded", "source_authority_retry", "writer_fenced")
+				}
+				if _, _, e = s.pendingSourceAuthorityEvents(ctx, events); e != nil {
+					return e
+				}
+				break
+			}
+		}
 		_, insertErr = s.chPost(ctx, sql, payload, "application/x-ndjson")
 		readbackErr := s.readbackSourceAuthorityEvents(ctx, topology, events)
 		if readbackErr == nil {

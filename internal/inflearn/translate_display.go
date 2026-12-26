@@ -623,6 +623,13 @@ func (s *Service) pickDisplayCurriculumTranslationCandidates(ctx context.Context
             %s
           GROUP BY course_id, locale, section_id, unit_id
           HAVING unit_title != ''
+            AND (course_id,locale,max_fetched_at) IN (
+              SELECT course_id,locale,max(fetched_at)
+              FROM %s.inflearn_course_dim
+              WHERE locale IN ('ko','en') %s
+              GROUP BY course_id,locale
+              HAVING argMax(status,tuple(fetched_at,status != 'PUBLISH')) = 'PUBLISH'
+            )
         ),
         native_target AS (
           SELECT course_id AS native_course_id, section_id AS native_section_id, unit_id AS native_unit_id
@@ -704,7 +711,7 @@ func (s *Service) pickDisplayCurriculumTranslationCandidates(ctx context.Context
         ORDER BY c.order_max_fetched_at DESC, c.course_id DESC, c.section_id ASC, c.unit_id ASC
         LIMIT %d
         SETTINGS max_execution_time = 20, timeout_overflow_mode = 'break', max_threads = 4
-    `, chIdent(s.Cfg.CHServiceDatabase), courseIDFilter, nativePredicate, sourcePreference, chTablePathWithDefault(s.Cfg.TranslationCurriculumTable, "Data_Lecture_Inflearn_Service", "inflearn_course_curriculum_display_translation"), QuoteSQLString(target), H64(curriculumTranslationPromptContract), limit)
+    `, chIdent(s.Cfg.CHServiceDatabase), courseIDFilter, chIdent(s.Cfg.CHServiceDatabase), courseIDFilter, nativePredicate, sourcePreference, chTablePathWithDefault(s.Cfg.TranslationCurriculumTable, "Data_Lecture_Inflearn_Service", "inflearn_course_curriculum_display_translation"), QuoteSQLString(target), H64(curriculumTranslationPromptContract), limit)
 	rows, err := s.CHQueryRows(ctx, sql)
 	if err != nil {
 		return nil, err

@@ -2,7 +2,7 @@ import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from scripts.inflearn_server import InflearnJob
+from scripts.inflearn_server import COMMANDS, InflearnJob
 
 
 class Server(unittest.TestCase):
@@ -67,6 +67,54 @@ class Server(unittest.TestCase):
         self.allowed = True
         self.run_job("translations")
         self.assertEqual(self.order, ["translations", "translate"])
+
+    def test_readers_is_inventory_only(self):
+        self.assertEqual(
+            COMMANDS["readers"],
+            ("inflearn-refresh-public-views", "--check-readers-only"),
+        )
+        self.assertEqual(
+            self.run_job("readers"), {"reason": "processed", "readers_verified": True}
+        )
+        self.assertEqual(self.order, ["readers"])
+
+    def test_collect_requires_separate_proofs(self):
+        self.execute = lambda name, *_: name != "update"
+        stopped = self.run_job("collect")
+        self.assertEqual(stopped, {"reason": "reconcile_required"})
+
+        self.execute = lambda *_: True
+        self.practice_receipt = lambda *_: False
+        partial = self.run_job("collect")
+        self.assertTrue(partial["source_verified"])
+        self.assertFalse(partial["practice_verified"])
+        self.assertNotIn("translation_verified", partial)
+        self.assertNotIn("public_verified", partial)
+
+    def test_publication_receipt_is_only_used_for_freshness(self):
+        refresh = "018f0000-0000-7000-8000-000000000010"
+        calls = []
+
+        def execute(name, env, _):
+            calls.append((name, env.get("PUBLIC_REFRESH_RUN_UUID")))
+            return True
+
+        self.execute = execute
+        self.publication_receipt = lambda *_: None
+        pending = self.run_job("collect")
+        self.assertTrue(pending["translation_verified"])
+        self.assertNotIn("public_verified", pending)
+        self.assertEqual(calls, [("new", None), ("update", None), ("translate", None)])
+
+        calls.clear()
+        self.publication_receipt = lambda *_: refresh
+        result = self.run_job("collect")
+        self.assertEqual(
+            calls, [("new", None), ("update", None), ("translate", None), ("freshness", refresh)]
+        )
+        self.assertEqual(COMMANDS["freshness"], ("inflearn-verify-public-freshness",))
+        # A zero exit does not replace independent owner readback.
+        self.assertFalse(result["public_verified"])
 
     def test_replay_resume_and_drift(self):
         import hashlib
