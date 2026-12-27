@@ -359,3 +359,62 @@ func TestLectureCloseDominatesStaleListingAndRejectsFutureRecovery(t *testing.T)
 		})
 	}
 }
+
+// Go through the course_dim projection, not the retained-observation reader.
+// A first batch can include a withdrawal before any previous event is on disk.
+func TestLectureMixedBatchWithdrawal(t *testing.T) {
+	in := lectureCapture()
+	stop := in.At.Add(time.Hour)
+	capture := stop.Add(time.Hour)
+	record := func(status string, fetched time.Time, updated string) map[string]any {
+		d := asMap(in.Course.OnlineInfo["data"])
+		d["status"], d["lastUpdatedAt"] = status, updated
+		return buildCourseRows(&in.Course, fetched).CourseDim[0]
+	}
+	for _, status := range []string{"HIDE", "DELETED"} {
+		closed := record(status, stop, "")
+		for _, tc := range []struct {
+			name, updated, duplicate string
+			reopen                   bool
+		}{
+			{"absent", "", "", false},
+			{"older", "2026-12-01T12:59:59Z", "", false},
+			{"equal", "2026-12-01T13:00:00Z", "", false},
+			{"future", "2026-12-01T14:00:00.001Z", "", false},
+			{"newer", "2026-12-01T13:01:00Z", "", true},
+			{"at_capture", "2026-12-01T14:00:00Z", "", true},
+			{"repeat", "2026-12-01T13:01:00Z", "2026-12-01T13:01:00Z", true},
+			{"conflict", "2026-12-01T13:01:00Z", "2026-12-01T13:02:00Z", false},
+			{"conflict_old", "2026-12-01T12:50:00Z", "2026-12-01T13:02:00Z", false},
+			{"conflict_missing", "", "2026-12-01T13:02:00Z", false},
+			{"conflict_future", "2026-12-01T14:01:00Z", "2026-12-01T13:02:00Z", false},
+		} {
+			t.Run(status+"_"+tc.name, func(t *testing.T) {
+				published := record("PUBLISH", capture, tc.updated)
+				batches := [][]map[string]any{{closed, published}, {published, closed}}
+				if tc.duplicate != "" {
+					other := record("PUBLISH", capture, tc.duplicate)
+					batches = [][]map[string]any{
+						{closed, published, other}, {closed, other, published},
+						{published, closed, other}, {other, closed, published},
+						{published, other, closed}, {other, published, closed},
+					}
+				}
+				for index, batch := range batches {
+					events, err := sourceAuthorityEventsFromCourseRows(batch)
+					if err != nil || len(events) != 1 {
+						t.Fatalf("permutation %d: %v, got %d events", index, err, len(events))
+					}
+					got := events[0]
+					if tc.reopen {
+						if got.restrictive() || !got.SourceFetched.Equal(capture) || !got.SourceUpdated.After(stop) || got.SourceUpdated.After(capture) {
+							t.Errorf("permutation %d: valid provider correction lost", index)
+						}
+					} else if got.Status != status || !got.SourceFetched.Equal(stop) {
+						t.Errorf("permutation %d: unproven restoration replaced withdrawal", index)
+					}
+				}
+			})
+		}
+	}
+}
