@@ -33,6 +33,14 @@ type sourceAuthorityEvent struct {
 
 func (e sourceAuthorityEvent) restrictive() bool { return e.Status != "PUBLISH" }
 
+// The batch and the stored authority history must agree on what proves a
+// restoration. Compare against the same millisecond precision as the ledger.
+func (e sourceAuthorityEvent) canRestoreAfter(withdrawalMS int64) bool {
+	return e.SourceFetched.UnixMilli() > withdrawalMS &&
+		e.SourceUpdated.UnixMilli() > withdrawalMS &&
+		!e.SourceUpdated.After(e.SourceFetched)
+}
+
 func (s *Service) sourceAuthorityClient() (*Service, error) {
 	user := strings.TrimSpace(s.Cfg.PublicationCHUser)
 	password := s.Cfg.PublicationCHPassword
@@ -185,8 +193,15 @@ func sourceAuthorityEventsFromCourseRows(rows []map[string]any) ([]sourceAuthori
 			if fetched.Before(previous.SourceFetched) {
 				continue
 			}
-			if fetched.Equal(previous.SourceFetched) && status != previous.Status {
-				return nil, stateError("degraded", "source_authority_event", "conflicting_same_time_event")
+			if fetched.Equal(previous.SourceFetched) {
+				if status != previous.Status {
+					return nil, stateError("degraded", "source_authority_event", "conflicting_same_time_event")
+				}
+				// Conflicting edits at the same capture time cannot prove a
+				// correction. Do not let input order select the last edit.
+				if !event.restrictive() && !updated.Equal(previous.SourceUpdated) {
+					event.SourceUpdated = time.Time{}
+				}
 			}
 		}
 		byKey[key] = event
@@ -197,7 +212,7 @@ func sourceAuthorityEventsFromCourseRows(rows []map[string]any) ([]sourceAuthori
 	out := make([]sourceAuthorityEvent, 0, len(byKey))
 	for key, event := range byKey {
 		// The same batch can contain a stale page fetched after a withdrawal.
-		if closed, ok := withdrawals[key]; ok && !event.restrictive() && !event.SourceUpdated.After(closed.SourceFetched) {
+		if closed, ok := withdrawals[key]; ok && !event.restrictive() && !event.canRestoreAfter(closed.SourceFetched.UnixMilli()) {
 			event = closed
 		}
 		out = append(out, event)
@@ -278,7 +293,7 @@ func (s *Service) pendingSourceAuthorityEvents(ctx context.Context, events []sou
 			if asString(row["status"]) != "PUBLISH" && latestMS > closed {
 				closed = latestMS
 			}
-			if closed > 0 && (event.SourceFetched.UnixMilli() <= closed || event.SourceUpdated.UnixMilli() <= closed || event.SourceUpdated.After(event.SourceFetched)) {
+			if closed > 0 && !event.canRestoreAfter(closed) {
 				return nil, nil, stateError("degraded", "source_authority_stale_check", "stale_restoration")
 			}
 		}
